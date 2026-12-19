@@ -19,7 +19,7 @@
     async function resolvePoems(poems,{isCurrent=()=>true}={}){
       const output=[...poems],requests=new Map();
       for(const [index,p]of poems.entries()){
-        if(p[0]!==null)continue;
+        if(p[0]!==null&&p[5])continue;
         const id=p[4],chunk=manifest.metadataChunks?.[Math.floor(id/manifest.metadataChunkSize)];
         if(!chunk||id<chunk.firstId||id>=chunk.firstId+chunk.poems)throw Error('作品出处索引不完整');
         if(!requests.has(chunk.file))requests.set(chunk.file,{chunk,items:[]});

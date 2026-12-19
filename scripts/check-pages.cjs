@@ -3,6 +3,8 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const versionAssets = require('./version-assets.cjs');
 const {dataFiles} = require('./packed-data.cjs');
+const {directory,parseCatalog} = require('../dist/lookup.js');
+const {gunzipSync} = require('node:zlib');
 const root = path.resolve(__dirname, '../dist');
 const files = new Map();
 function walk(directory, prefix = '') {
@@ -39,4 +41,19 @@ assert.equal(new Set(chunks.map(c=>c.file)).size,chunks.length,'分块文件名�
 for (const chunk of chunks) { assert.equal(path.posix.basename(chunk.file),chunk.file); assert.ok(files.has('data/'+chunk.file),`缺少词库：${chunk.file}`); }
 const expectedData = new Set(['manifest.js','manifest.json','LICENSE-chinese-poetry.txt','LICENSE-werneror-poetry.txt',...dataFiles(manifest)]);
 for (const file of files.keys()) if(file.startsWith('data/')) assert.ok(expectedData.has(file.slice(5)),`发布目录存在未使用的数据：${file}`);
-console.log(`Pages 检查通过：${files.size} 个文件，${size.toLocaleString('en-US')} 字节（${(size/1_000_000).toFixed(1)} MB），发布目录 dist。`);
+async function checkLookup() {
+  const expected = new Set();
+  for (const n of [5,7]) {
+    const base = await directory(manifest,n);
+    const catalog = gunzipSync(fs.readFileSync(path.join(root,base,'catalog.bin')));
+    const {rows,pageSize,entries} = parseCatalog(catalog,n);
+    expected.add(base+'catalog.bin');
+    expected.add(base+'order.bin');
+    for (const {file} of entries.values()) expected.add(base+'c'+file+'.bin');
+    for (let i=0;i<Math.ceil(rows/pageSize);i++) expected.add(base+'p'+i+'.bin');
+  }
+  for (const file of expected) assert.ok(files.get(file)>0,`缺少索引：${file}`);
+  for (const file of files.keys()) if (file.startsWith('lookup/')) assert.ok(expected.has(file),`存在旧索引：${file}`);
+  console.log(`Pages 检查通过：${files.size} 个文件，${size.toLocaleString('en-US')} 字节（${(size/1_000_000).toFixed(1)} MB），发布目录 dist。`);
+}
+checkLookup().catch(e=>{console.error(e);process.exitCode=1;});

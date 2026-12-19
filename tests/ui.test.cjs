@@ -1,7 +1,7 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const E=require('../dist/engine.js'),D=require('../dist/dynasties.js'),S=require('../dist/search.js');
 // Exercise the page controller with a small, controlled corpus.
-function page(items=[],{missing=[],resolvePoems,files={}}={}){
+function page(items=[],{missing=[],resolvePoems,files={},lookup}={}){
   const elements=new Map(),timers=new Map(),calls=[],listeners=new Map(),dataCalls=[];let timerId=0;
   function element(id=''){
     let html='';const selectors=new Map();
@@ -17,6 +17,7 @@ function page(items=[],{missing=[],resolvePoems,files={}}={}){
   const manifest={format:3,poems:1,strictPairs:1,pairs:1,collections:{},dynastyLabels:['清'],chunks:[{file:'qing.js',lengths:[7,7],strictPairs:1,strictDynasties:['清'],dynasties:['清']}]};
   const document={getElementById:get,createElement:()=>element(),querySelectorAll:selector=>selector==='[data-close-dialog]'?[get('close-poem')]:[],querySelector:()=>element(),addEventListener(type,fn){listeners.set('document:'+type,fn);},head:{append(script){const file=script.src.slice(5);dataCalls.push(file);if(!(file in files))throw Error('Unexpected data load: '+file);window.POETRY_REGISTER(file,files[file]);queueMicrotask(()=>script.onload());}}};
   const window={PoetryEngine:E,PoetryDynasties:D,POETRY_MANIFEST:manifest,PoetrySearch:{...S,createSearcher(){return {resolvePoems,async run(query){calls.push(query);return {items};}};}}};
+  if(lookup)Object.assign(window,{location:{protocol:'https:'},DecompressionStream,crypto,PoetryLookup:{createLookup:()=>lookup}});
   vm.runInNewContext(fs.readFileSync(require.resolve('../dist/couplets.js'),'utf8'),{window,document,performance,setTimeout(fn){timers.set(++timerId,fn);return timerId;},clearTimeout(id){timers.delete(id);}});
   return {get,calls,dataCalls,dispatch(id,type,formId){const event={target:get(id)};if(formId)listeners.get(formId+':'+type)?.(event);listeners.get('document:'+type)?.(event);},flush(){for(const [id,fn]of [...timers]){timers.delete(id);fn();}}};
 }
@@ -99,6 +100,53 @@ test('有冲突的条件不会读取词库，朝代预估使用当前多选范�
 });
 
 const settle=()=>new Promise(setImmediate);
+test('索引结果按页加载，连续跳页保留最后选择，清空后不显示过期结果',async()=>{
+  const pending=[],items=candidates(48);
+  const p=page([],{lookup:{supports:()=>true,run:async()=>({
+    length:items.length,
+    page:(start,count,current)=>start===0?items.slice(0,count):new Promise(resolve=>{
+      pending.push({current,finish:()=>resolve(items.slice(start,start+count))});
+    })
+  })}});
+  await p.get('filter-form').onsubmit(submit);
+  assert.equal(p.calls.length,0);assert.equal(p.get('result-count').textContent,'48');
+  assert.equal(p.get('results').children.length,20);
+  p.get('next-page').onclick();
+  p.get('page-number').value='3';p.get('jump-page').onclick();
+  assert.equal(pending[0].current(),false);
+  pending[1].finish();await settle();pending[0].finish();await settle();
+  assert.match(p.get('page-info').textContent,/第 3 \/ 3 页/);
+  assert.equal(p.get('results').children.length,8);
+  assert.match(p.get('results').children[0].innerHTML,/上句41/);
+  p.get('prev-page').onclick();p.get('reset-button').onclick();p.flush();
+  pending[2].finish();await settle();assert.equal(p.get('pagination').hidden,true);
+  assert.equal(p.get('results').children.length,0);
+});
+test('索引首屏缺失时自动回退，翻页失败保留旧页并支持重试或完整检索',async()=>{
+  const items=candidates(45);
+  let fail=true;
+  const p=page(items,{lookup:{supports:()=>true,run:async()=>({
+    length:items.length,
+    async page(start,count){
+      if(fail)throw Error('offline');
+      return items.slice(start,start+count);
+    }
+  })}});
+  await p.get('filter-form').onsubmit(submit);
+  assert.equal(p.calls.length,1);assert.match(p.get('notice').textContent,/完整词库/);
+  fail=false;await p.get('filter-form').onsubmit(submit);
+  fail=true;p.get('next-page').onclick();await settle();
+  assert.match(p.get('results').children[0].innerHTML,/上句1</);
+  assert.equal(p.get('result-count').textContent,'45');
+  assert.equal(p.get('notice').hidden,false);
+  fail=false;await p.get('notice').children[0].onclick();
+  assert.equal(p.get('notice').hidden,true);assert.equal(p.calls.length,1);
+  assert.match(p.get('results').children[0].innerHTML,/上句21/);
+  fail=true;p.get('next-page').onclick();await settle();
+  await p.get('notice').children.at(-1).onclick();
+  assert.equal(p.calls.length,2);assert.match(p.get('page-info').textContent,/第 3 \/ 3 页/);
+  assert.equal(p.get('results').children.length,5);
+});
 const lazyCandidates=n=>candidates(n).map((item,id)=>({...item,sources:[[null,null,'清',null,id]]}));
 const completePoem=p=>['题目'+p[4],'作者'+p[4],p[2],'选集',p[4],'body.js',p[4]];
 function deferredMetadata(){
