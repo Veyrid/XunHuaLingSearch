@@ -122,7 +122,7 @@ test('索引结果按页加载，连续跳页保留最后选择，清空后不�
   pending[2].finish();await settle();assert.equal(p.get('pagination').hidden,true);
   assert.equal(p.get('results').children.length,0);
 });
-test('索引首屏缺失时自动回退，翻页失败保留旧页并支持重试或完整检索',async()=>{
+test('首屏和翻页失败均不自动读完整词库，支持重试和手动切换',async()=>{
   const items=candidates(45);
   let fail=true;
   const p=page(items,{lookup:{supports:()=>true,run:async()=>({
@@ -133,19 +133,69 @@ test('索引首屏缺失时自动回退，翻页失败保留旧页并支持重�
     }
   })}});
   await p.get('filter-form').onsubmit(submit);
-  assert.equal(p.calls.length,1);assert.match(p.get('notice').textContent,/完整词库/);
-  fail=false;await p.get('filter-form').onsubmit(submit);
+  assert.equal(p.calls.length,0);assert.match(p.get('notice').textContent,/完整词库/);
+  assert.match(p.get('results').innerHTML,/检索未完成/);
+  fail=false;await p.get('notice').children[0].onclick();
   fail=true;p.get('next-page').onclick();await settle();
   assert.match(p.get('results').children[0].innerHTML,/上句1</);
   assert.equal(p.get('result-count').textContent,'45');
   assert.equal(p.get('notice').hidden,false);
   fail=false;await p.get('notice').children[0].onclick();
-  assert.equal(p.get('notice').hidden,true);assert.equal(p.calls.length,1);
+  assert.equal(p.get('notice').hidden,true);assert.equal(p.calls.length,0);
   assert.match(p.get('results').children[0].innerHTML,/上句21/);
   fail=true;p.get('next-page').onclick();await settle();
   await p.get('notice').children.at(-1).onclick();
-  assert.equal(p.calls.length,2);assert.match(p.get('page-info').textContent,/第 3 \/ 3 页/);
+  assert.equal(p.calls.length,1);assert.match(p.get('page-info').textContent,/第 3 \/ 3 页/);
   assert.equal(p.get('results').children.length,5);
+});
+test('首屏可先阅读，统计失败和重试时保留首屏，完成后允许跳到末页',async()=>{
+  const items=candidates(45),pending=[];
+  const p=page(items,{lookup:{supports:()=>true,run(c,q,current,{onFirstPage,count}){
+    onFirstPage(items.slice(0,count));
+    return new Promise((resolve,reject)=>pending.push({reject,finish:()=>resolve({
+      length:items.length,page:(start,size)=>items.slice(start,start+size)
+    })}));
+  }}});
+  const work=p.get('filter-form').onsubmit(submit);
+  assert.equal(p.get('result-count').textContent,'20+');
+  assert.match(p.get('results-description').textContent,/正在统计/);
+  assert.equal(p.get('pagination').hidden,true);
+  const first=p.get('results').children[0];
+  assert.match(first.innerHTML,/上句1</);
+  pending[0].reject(Error('offline'));await work;
+  assert.equal(p.calls.length,0);assert.equal(p.get('notice').hidden,false);
+  const retry=p.get('notice').children[0].onclick();
+  assert.equal(p.get('results').children[0],first);
+  pending[1].finish();await retry;
+  assert.equal(p.get('results').children[0],first);
+  assert.equal(p.get('result-count').textContent,'45');
+  assert.equal(p.get('pagination').hidden,false);
+  p.get('page-number').value='3';p.get('jump-page').onclick();await settle();
+  assert.equal(p.get('results').children.length,5);
+  assert.match(p.get('results').children[0].innerHTML,/上句41/);
+  assert.equal(p.calls.length,0);
+});
+test('用户主动切换到完整词库后才读取，失败的统计不会当成总数',async()=>{
+  const items=candidates(32);
+  const p=page(items,{lookup:{supports:()=>true,async run(c,q,current,{onFirstPage}){
+    onFirstPage(items.slice(0,20));throw Error('offline');
+  }}});
+  assert.equal(await p.get('filter-form').onsubmit(submit),undefined);
+  assert.equal(p.calls.length,0);
+  const work=p.get('notice').children[1].onclick();
+  assert.equal(p.get('results').children.length,20);
+  assert.equal(await work,32);assert.equal(p.calls.length,1);
+  assert.equal(p.get('result-count').textContent,'32');
+});
+test('清空条件后不显示迟到的首屏和统计错误',async()=>{
+  let finish;
+  const p=page([],{lookup:{supports:()=>true,run(c,q,current,{onFirstPage}){
+    return new Promise((resolve,reject)=>{finish=()=>{onFirstPage(candidates(20));reject(Error('stale'));};});
+  }}});
+  const work=p.get('filter-form').onsubmit(submit);
+  p.get('reset-button').onclick();p.flush();finish();await work;
+  assert.equal(p.get('notice').hidden,true);assert.equal(p.get('pagination').hidden,true);
+  assert.equal(p.get('results').children.length,0);assert.equal(p.calls.length,0);
 });
 const lazyCandidates=n=>candidates(n).map((item,id)=>({...item,sources:[[null,null,'清',null,id]]}));
 const completePoem=p=>['题目'+p[4],'作者'+p[4],p[2],'选集',p[4],'body.js',p[4]];

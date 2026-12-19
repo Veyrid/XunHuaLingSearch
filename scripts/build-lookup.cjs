@@ -3,7 +3,7 @@ const fs=require('node:fs'),path=require('node:path'),assert=require('node:asser
 const {gzipSync,gunzipSync}=require('node:zlib');
 const {readData}=require('./packed-data.cjs');
 const D=require('../dist/dynasties.js');
-const {directory,parseCatalog,positions,sourcesInOrder}=require('../dist/lookup.js');
+const {directory,parseCatalog,positions,sourcesInOrder,excludedIds,fast}=require('../dist/lookup.js');
 
 function encode(values){
   const bytes=Buffer.allocUnsafe(values.length*5);
@@ -69,7 +69,7 @@ function postings(records,n){
 }
 
 async function build(data,root,m,n,{pageSize=512,groupBytes=24000}={}){
-  const folder=path.join(root,await directory(m,n));
+  const base=await directory(m,n),folder=path.join(root,base);
   fs.mkdirSync(folder,{recursive:true});
   let size=0;
   const write=(name,raw)=>{
@@ -102,11 +102,12 @@ async function build(data,root,m,n,{pageSize=512,groupBytes=24000}={}){
       meta[id]=[title,author,collection,label];
     }
   }
+  function display({u,l,sources}){
+    const [title,author,collection]=meta[sources[0]];
+    return [u,l,title,author,collection,...sources];
+  }
   for(let first=0;first<records.length;first+=pageSize){
-    const page=records.slice(first,first+pageSize).map(({u,l,sources})=>{
-      const [title,author,collection]=meta[sources[0]];
-      return [u,l,title,author,collection,...sources];
-    });
+    const page=records.slice(first,first+pageSize).map(display);
     const name='p'+first/pageSize;
     write(name,JSON.stringify(page));
     assert.deepEqual(JSON.parse(read(name)),page);
@@ -117,10 +118,13 @@ async function build(data,root,m,n,{pageSize=512,groupBytes=24000}={}){
   const catalog=JSON.stringify({length:n,rows:records.length,pageSize,files:groups});
   const {entries}=parseCatalog(Buffer.from(catalog),n);
   const coverage=new Uint16Array(records.length);
+  const chars=[];
   let file=-1,part;
   for(const [c,entry] of entries){
+    const rank=chars.length,ids=[];
     if(file!==entry.file){file=entry.file;part=read('c'+file);}
     positions(part.subarray(entry.offset,entry.offset+entry.len),n,records.length,(id,mask)=>{
+      if(rank<fast.prefixes)ids.push(id);
       assert.ok(!(coverage[id]&mask));
       coverage[id]|=mask;
       const {u,l}=records[id];
@@ -130,6 +134,19 @@ async function build(data,root,m,n,{pageSize=512,groupBytes=24000}={}){
         assert.equal(letter,c);
       }
     });
+    if(rank>=fast.prefixes)continue;
+    // IDs are already unique and ordered by earliest source, even if a
+    // character occurs more than once on either line.
+    const prefix=ids.slice(0,fast.limit).map(id=>[id,...display(records[id])]);
+    chars.push([c,ids.length,prefix.at(-1)[0]]);
+    write(fast.prefix(rank),JSON.stringify(prefix));
+    assert.deepEqual(JSON.parse(read(fast.prefix(rank))),prefix);
+    if(rank<fast.exclusions){
+      write(fast.exclusion(rank),encode(ids.map((id,i)=>id-(ids[i-1]||0))));
+      let j=0;
+      excludedIds(read(fast.exclusion(rank)),records.length,id=>assert.equal(id,ids[j++]));
+      assert.equal(j,ids.length);
+    }
   }
   assert.ok(coverage.every(mask=>mask===(1<<(2*n))-1));
   // Match every source in order against the full input, skipping only
@@ -147,18 +164,29 @@ async function build(data,root,m,n,{pageSize=512,groupBytes=24000}={}){
   assert.equal(i,rows.length);
   assert.ok(records.every((r,id)=>cursors[id]===r.sources.length));
   write('catalog',catalog);
-  return {length:n,sourceRows:i,couplets:records.length,characters:entries.size,bytes:size,folder};
+  return {length:n,sourceRows:i,couplets:records.length,characters:entries.size,bytes:size,folder,guide:{base,chars}};
 }
 
-module.exports={build};
+function readGuide(root){
+  const html=fs.readFileSync(path.join(root,'index.html'),'utf8');
+  return JSON.parse(html.match(/<script id="lookup-guide" type="application\/json">([^<]*)<\/script>/)[1]);
+}
+module.exports={build,readGuide};
 if(require.main===module){
   const root=path.resolve(__dirname,'../dist'),data=path.join(root,'data');
   const m=JSON.parse(fs.readFileSync(path.join(data,'manifest.json'),'utf8'));
   (async()=>{
     assert.equal(m.format,4);
+    const guides={};
     for(const n of [5,7]){
-      const {folder,...stats}=await build(data,root,m,n);
+      const {folder,guide,...stats}=await build(data,root,m,n);
+      guides[n]=guide;
       console.log(stats);
     }
+    const entry=path.join(root,'index.html'),html=fs.readFileSync(entry,'utf8');
+    const next=html.replace(/(<script id="lookup-guide" type="application\/json">)[^<]*/,
+      (_,open)=>open+JSON.stringify(guides).replaceAll('<','\\u003c'));
+    if(next!==html)fs.writeFileSync(entry,next);
+    assert.deepEqual(readGuide(root),guides);
   })().catch(e=>{console.error(e);process.exitCode=1;});
 }

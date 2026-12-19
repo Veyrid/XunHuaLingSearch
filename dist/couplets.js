@@ -19,8 +19,11 @@
   }
   load.has=file=>cache.has(file);
   const searcher=window.PoetrySearch.createSearcher({manifest,load});
+  function readGuide(){
+    try{return JSON.parse($('lookup-guide')?.textContent||'{}');}catch{return {};}
+  }
   const lookup=window.PoetryLookup&&/^https?:$/.test(window.location.protocol)&&
-    window.DecompressionStream&&window.crypto?.subtle?window.PoetryLookup.createLookup(manifest):null;
+    window.DecompressionStream&&window.crypto?.subtle?window.PoetryLookup.createLookup(manifest,undefined,readGuide()):null;
   const canLookup=(compiled,query)=>lookup?.supports(compiled,query,$('script-mode').value==='original');
   function total(){return state.indexed?.length??state.matches.length;}
   function renderDynasties(){
@@ -76,46 +79,91 @@
     if(compiled.rounds.length)chips.push([`${compiled.rounds.length} 轮整副反馈`,'']);$('active-filters').innerHTML=chips.map(([text,c])=>`<span class="filter-chip ${c}">${escape(text)}</span>`).join('');
   }
   function empty(title,text){resultRevision++;$('results').innerHTML=`<div class="empty-state"><div class="empty-symbol" aria-hidden="true">寻</div><h3>${escape(title)}</h3><p>${escape(text)}</p></div>`;$('pagination').hidden=true;}
-  async function search(useIndex=true,requestedPage=1){
+  function recovery(message,retryAction,fullAction){
+    const notice=$('notice');notice.hidden=false;notice.replaceChildren();notice.textContent=message;
+    for(const [label,action] of [['重试',retryAction],['用完整词库检索',fullAction]]){
+      const button=document.createElement('button');button.type='button';button.className='quiet';
+      button.textContent=label;button.onclick=action;notice.append(button);
+    }
+  }
+  async function search(useIndex=true,requestedPage=1,keepResults=false){
     clearTimeout(debounce);if(composing)return;
-    const revision=++state.revision,query=readInput(),compiled=E.compile(query);state.compiled=compiled;state.page=1;state.indexed=null;state.matches=[];renderChips(query,compiled);$('notice').hidden=true;
+    const revision=++state.revision,query=readInput(),compiled=E.compile(query);
+    state.compiled=compiled;
+    if(!keepResults){state.page=1;state.indexed=null;state.matches=[];}
+    renderChips(query,compiled);$('notice').hidden=true;
     if(compiled.errors.length){prepareSearch();return;}
     if(!manifest||![3,4].includes(manifest.format)){$('result-count').textContent='—';empty('上下句词库尚未就绪','请保留完整文件夹，词库更新后刷新本页。');return;}
     const original=$('script-mode').value==='original',started=performance.now();
-    $('search-button').disabled=true;$('search-button').textContent='正在检索…';$('result-count').textContent='…';$('results-description').textContent='正在筛选上下句并合并相同结果…';empty('正在检索','首次需读取相应词库，耗时取决于所选范围与网络或本地文件速度。');
+    const current=()=>revision===state.revision;
+    const elapsed=()=>((performance.now()-started)/1000).toFixed(2);
+    let preview=keepResults&&state.matches.length>0&&!state.indexed,firstTime;
+    $('search-button').disabled=true;$('search-button').textContent='正在检索…';
+    $('pagination').hidden=true;
+    $('results-description').textContent=preview?'已保留第一页，正在统计总数…':'正在筛选上下句并合并相同结果…';
+    if(!state.matches.length){
+      $('result-count').textContent='…';
+      empty('正在检索','首次需读取相应词库，耗时取决于所选范围与网络或本地文件速度。');
+    }
+    function onFirstPage(items){
+      if(!current()||preview)return;
+      firstTime=elapsed();preview=true;state.matches=items;
+      $('result-count').textContent=PAGE_SIZE+'+';
+      $('results-description').textContent=`已显示前 ${PAGE_SIZE} 副 · 首屏 ${firstTime} 秒 · 正在统计总数…`;
+      renderResults(true);
+    }
     try{
-      const current=()=>revision===state.revision;
       if(useIndex&&canLookup(compiled,query)){
         try{
-          const indexed=await lookup.run(compiled,query,current);
+          const indexed=await lookup.run(compiled,query,current,{onFirstPage,count:PAGE_SIZE});
           if(!indexed||!current())return;
           const items=indexed.length?await indexed.page(0,PAGE_SIZE,current):[];
           if(!items||!current())return;
-          state.indexed=indexed;state.matches=items;
+          state.indexed=indexed;state.matches=items;state.page=1;
         }catch{
           if(!current())return;
-          $('notice').textContent='索引读取失败，已切换到完整词库检索。';$('notice').hidden=false;
+          $('results-description').textContent=preview?'已保留第一页，暂时无法统计总数。':'索引读取失败';
+          if(!preview){$('result-count').textContent='—';empty('检索未完成','请重试或选择完整词库。');}
+          recovery('索引读取失败。重试会复用已读取的文件，完整词库需要下载更多数据。',
+            ()=>current()&&search(true,1,preview),()=>current()&&search(false,1,preview));
+          return;
         }
-      }
-      if(!state.indexed){
+      }else{
         const result=await searcher.run(query,{compiled,original,isCurrent:current,onProgress:p=>{
           if(!current())return;
           if(p.method==='refine')$('results-description').textContent='正在从已有候选中继续筛选…';
           else if(p.done%10===0||p.done===p.total)$('results-description').textContent=`正在筛选上下句 · ${p.done} / ${p.total} 个数据分块`;
         }});
         if(!result||!current())return;
-        state.matches=result.items;
+        state.indexed=null;state.matches=result.items;
         state.page=Math.max(1,Math.min(requestedPage,Math.ceil(total()/PAGE_SIZE)));
       }
       $('result-count').textContent=fmt(total());const unfinished=state.rounds.length-compiled.rounds.length;
-      $('results-description').textContent=`${query.pairingMode==='strict'?'严格配对':'宽松配对'} · ${original?'原文':'简体'}匹配 · 朝代由早到晚 · 已去重 · ${((performance.now()-started)/1000).toFixed(2)} 秒${unfinished?` · ${unfinished} 轮未标完，暂不参与`:''}`;renderResults();
-    }catch(error){if(revision!==state.revision)return;$('result-count').textContent='—';$('results-description').textContent='数据读取失败';empty('词库加载失败',error.message+'。请检查网络连接或离线版 data 文件夹后重试。');}
-    finally{if(revision===state.revision){$('search-button').disabled=false;$('search-button').textContent='开始检索';}}
+      const time=firstTime?`首屏 ${firstTime} 秒 · 总计 ${elapsed()} 秒`:`${elapsed()} 秒`;
+      $('results-description').textContent=`${query.pairingMode==='strict'?'严格配对':'宽松配对'} · ${original?'原文':'简体'}匹配 · 朝代由早到晚 · 已去重 · ${time}${unfinished?` · ${unfinished} 轮未标完，暂不参与`:''}`;
+      if(preview&&state.indexed)renderPagination();
+      else renderResults();
+      return total();
+    }catch(error){
+      if(!current())return;
+      $('results-description').textContent='数据读取失败';
+      if(keepResults&&state.matches.length){
+        if(state.indexed)renderPagination();
+        recovery('完整词库读取失败，已保留当前结果。',()=>current()&&(state.indexed?goToPage(requestedPage):search(true,1,true)),()=>current()&&search(false,requestedPage,true));
+      }else{
+        $('result-count').textContent='—';empty('词库加载失败',error.message+'。请检查网络连接或离线版 data 文件夹后重试。');
+      }
+    }
+    finally{if(current()){$('search-button').disabled=false;$('search-button').textContent='开始检索';}}
   }
   function highlighted(text,line){
     const c=state.compiled;return Array.from(text).map((letter,i)=>{const fixed=c.exact[line].get(i+1)===letter||c.rounds.some(r=>Array.from(r[line])[i]===letter&&r.states[line==='upper'?0:1][i]===2);const present=c.required.all.has(letter)||c.required[line].has(letter)||c.rounds.some(r=>Array.from(r.upper+r.lower).some((x,j)=>x===letter&&r.states.flat()[j]>0));return fixed?`<mark class="fixed">${escape(letter)}</mark>`:present?`<mark>${escape(letter)}</mark>`:escape(letter);}).join('');
   }
-  function renderResults(){
+  function renderPagination(){
+    const pages=Math.ceil(total()/PAGE_SIZE);$('pagination').hidden=false;$('page-info').textContent=`第 ${state.page} / ${fmt(pages)} 页 · 每页 ${PAGE_SIZE} 副`;$('prev-page').disabled=state.page===1;$('next-page').disabled=state.page===pages;
+    if($('page-number')){$('page-number').max=String(pages);$('page-number').value=String(state.page);}
+  }
+  function renderResults(preview=false){
     if(!state.matches.length){empty('暂时没有匹配的上下句','可逐条放宽条件，或切换简体 / 原文。词库不等同于游戏题库。');if($('pairing-mode').value==='strict'){const b=document.createElement('button');b.className='quiet broaden-button';b.textContent='保留条件，试试所有相邻句';b.onclick=()=>{$('pairing-mode').value='adjacent';pairingChanged();search();};$('results').querySelector('.empty-state').append(b);}return;}
     const start=state.indexed?0:(state.page-1)*PAGE_SIZE,items=state.matches.slice(start,start+PAGE_SIZE),revision=++resultRevision,queryRevision=state.revision;
     const current=()=>revision===resultRevision&&queryRevision===state.revision,rows=[];$('results').replaceChildren();
@@ -124,8 +172,7 @@
       row.querySelector('.copy-button').onclick=()=>copy(item.upper+'，\n'+item.lower+'。');row.querySelector('.poem-title-button').onclick=()=>showPoem(item);
     }
     for(const item of items){const row=document.createElement('article');row.className='result-row';paint(row,item,item.sources[0]);rows.push(row);$('results').append(row);}
-    const pages=Math.ceil(total()/PAGE_SIZE);$('pagination').hidden=false;$('page-info').textContent=`第 ${state.page} / ${fmt(pages)} 页 · 每页 ${PAGE_SIZE} 副`;$('prev-page').disabled=state.page===1;$('next-page').disabled=state.page===pages;
-    if($('page-number')){$('page-number').max=String(pages);$('page-number').value=String(state.page);}
+    if(!preview)renderPagination();
     if(items.some(item=>item.sources[0][0]===null)){
       searcher.resolvePoems(items.map(item=>item.sources[0]),{isCurrent:current}).then(poems=>{
         if(!poems||!current())return;
@@ -138,7 +185,7 @@
   }
   async function goToPage(value){
     const pages=Math.ceil(total()/PAGE_SIZE),page=Number(value);
-    if(!pages)return;
+    if(!pages||$('pagination').hidden)return;
     if(!Number.isInteger(page)||page<1||page>pages){toast(`请输入 1 到 ${fmt(pages)} 之间的整数页码`);$('page-number').focus();return;}
     if(state.indexed){
       const revision=++resultRevision,queryRevision=state.revision;
@@ -151,12 +198,8 @@
       }catch{
         if(!current())return;
         renderResults();
-        const notice=$('notice');notice.hidden=false;notice.textContent='本页读取失败，已保留当前结果。';
-        const retry=document.createElement('button');retry.className='quiet';retry.textContent='重试';
-        retry.onclick=()=>goToPage(page);
-        const full=document.createElement('button');full.className='quiet';full.textContent='用完整词库打开此页';
-        full.onclick=()=>search(false,page);
-        notice.append(retry,full);return;
+        recovery('本页读取失败，已保留当前结果。',()=>queryRevision===state.revision&&goToPage(page),
+          ()=>queryRevision===state.revision&&search(false,page,true));return;
       }
       $('notice').hidden=true;
     }
@@ -233,7 +276,7 @@
       <h3>游戏反馈</h3><p>上下两句全部标完后，整轮才参与筛选。默认按整副次数处理重复字：先分配绿色，再按上句到下句、从左到右分配黄色。灰色可能表示额外猜测次数用尽。游戏若只判断字是否存在，可选择“逐字判断”。</p>
       <h3>查看结果</h3><p>结果按朝代大致由早到晚排序，每页 20 副。可点击上一页、下一页，或输入页码后点击“跳转”或按回车。相同上下句合并显示；点击题名可查看全文及各个出处，也可一键复制。</p><p>朝代可多选；“明末清初”等过渡标签归入相关朝代，显示时保留来源标签。并存朝代采用固定的大致顺序，不代表作品的确切创作年份。</p>
       <h3>配对与用字</h3><p>默认严格配对，依据原文结构组成上下句。找不到时可试宽松模式，但相邻句可能跨联。顿号不单独拆句，如“念去去、千里烟波”按 7 字句检索。词和古体诗可能有不同断句，请结合全文核对。</p><p>简体模式统一词库与输入的常用繁简字；原文模式保留来源用字。按当前文字模式合并相同上下句，古籍版本与异体字差异仍可能影响匹配。</p>
-      <h3>在线与离线使用</h3><p>在线版的五言、七言简体严格检索只读取所需的索引，按页加载诗句。原文、宽松模式和其他字数按所选范围读取词库。点击题名查看各个出处和全文。</p><p>完整下载并解压项目后，可双击 index.html 离线使用。查询和游戏反馈在浏览器内处理，在线版只向本站请求静态文件。</p>
+      <h3>在线与离线使用</h3><p>在线版的五言、七言简体严格检索只读取所需的索引，按页加载诗句。部分常用字检索会先显示前 20 副，统计完成后可翻页。索引读取失败时，可重试或选择完整词库。原文、宽松模式和其他字数按所选范围读取词库。点击题名查看各个出处和全文。</p><p>完整下载并解压项目后，可双击 index.html 离线使用。查询和游戏反馈在浏览器内处理，在线版只向本站请求静态文件。</p>
       <h3>词库与许可</h3><p>${fmt(manifest.poems)} 首可配对作品，${fmt(manifest.strictPairs)} 条严格配对来源记录，宽松模式共 ${fmt(manifest.pairs)} 条。检索结果会去重，并非游戏官方题库。</p><p>诗词数据来自 <a href="https://github.com/chinese-poetry/chinese-poetry" target="_blank" rel="noopener noreferrer">chinese-poetry</a>（<a href="data/LICENSE-chinese-poetry.txt" target="_blank">MIT</a>）与 <a href="https://github.com/Werneror/Poetry" target="_blank" rel="noopener noreferrer">Werneror/Poetry</a>（<a href="data/LICENSE-werneror-poetry.txt" target="_blank">MIT</a>）。收录范围、版本和作品整理见 <a href="数据来源.md" target="_blank">数据来源</a>。</p><p>简繁转换使用 OpenCC-js（<a href="vendor/LICENSE-opencc-js.txt" target="_blank">MIT</a>），附有 <a href="vendor/THIRD_PARTY_LICENSES.md" target="_blank">第三方许可说明</a>及 <a href="vendor/LICENSES/Apache-2.0.txt" target="_blank">Apache 2.0 全文</a>。项目自身未设置开源许可证。</p>`;
   }
   if(document.modelContext?.registerTool){
@@ -250,7 +293,7 @@
       for(const type of ['required','excluded'])for(const scope of ['all','upper','lower'])$(fields[type][scope]).value=input[type]?.[scope]||'';
       state.exact=(input.exact||[]).map(r=>({...r}));state.misplaced=(input.misplaced||[]).map(r=>({...r}));state.rounds=[];
       if(input.lengths[0]===input.lengths[1]&&[0,5,7].includes(input.lengths[0]))setLength(input.lengths[0]);else{for(const [i,id] of ['upper-length','lower-length'].entries())$(id).value=input.lengths[i]||'';setLength('custom');state.lengths=[...input.lengths];}
-      renderRules('exact');renderRules('misplaced');renderRounds();clearTimeout(debounce);await search();return {pairingMode:$('pairing-mode').value,dynasties:[...state.dynasties],order:'朝代由早到晚',count:total(),examples:state.matches.slice(0,5).map(x=>({upper:x.upper,lower:x.lower,sources:x.sources.length}))};
+      renderRules('exact');renderRules('misplaced');renderRounds();clearTimeout(debounce);const count=await search();if(count===undefined)throw Error('检索未完成');return {pairingMode:$('pairing-mode').value,dynasties:[...state.dynasties],order:'朝代由早到晚',count,examples:state.matches.slice(0,5).map(x=>({upper:x.upper,lower:x.lower,sources:x.sources.length}))};
     }},{signal:lifecycle.signal})).catch(()=>{});}catch{}window.addEventListener('pagehide',()=>lifecycle.abort(),{once:true});
   }
   renderDynasties();prepareSearch();

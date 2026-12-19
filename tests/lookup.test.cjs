@@ -34,12 +34,14 @@ async function fixture(t,n=5){
     metadataChunks:[{file:'metadata.js',firstId:0,poems:5}]};
   write('strict.js',{poems:poems.map(p=>[p[4],dynastyLabels.indexOf(p[2])]),pairs});
   write('metadata.js',{poems});
-  await build(root,root,m,n,{pageSize:2,groupBytes:9});
+  const {guide}=await build(root,root,m,n,{pageSize:2,groupBytes:9});
   const calls=[];
-  const lookup=createLookup(m,async name=>{
+  const read=async name=>{
     calls.push(path.basename(name));
     return zlib.gunzipSync(fs.readFileSync(path.join(root,name)));
-  });
+  };
+  const create=(loader=read,info=guide)=>createLookup(m,loader,{[n]:info});
+  const lookup=create();
   const baseline=S.createSearcher({manifest:m,load:async f=>readData(root,f)});
   const search=async (conditions={})=>{
     const query={lengths:[n,n],pairingMode:'strict',...conditions},compiled=E.compile(query);
@@ -53,7 +55,7 @@ async function fixture(t,n=5){
     assert.deepEqual(key(items),key(full.items));
     return items;
   };
-  return {pairs,search,lookup,baseline,calls};
+  return {pairs,search,lookup,baseline,calls,read,create,guide};
 }
 
 function guess(pair,answer,mode){
@@ -109,4 +111,108 @@ test('按页读取，重复翻页复用数据，过期请求返回空，原文�
   assert.deepEqual(calls,['catalog.bin','p0.bin','p2.bin']);
   assert.equal(await result.page(2,2,()=>false),null);
   assert.equal(await lookup.run(compiled,query,()=>false),null);
+});
+
+test('首屏早于目录，合并重复出处，只补读其余页面，重复查询复用已下载文件',async t=>{
+  const {baseline,read,create,calls,guide}=await fixture(t);
+  const query={lengths:[5,5],pairingMode:'strict',required:{all:'明月'},excluded:{all:'水'}};
+  const full=await baseline.run(query);
+  const hold=Promise.withResolvers(),ready=Promise.withResolvers();
+  const index=create(async path=>{
+    if(path.endsWith('/catalog.bin'))await hold.promise;
+    return read(path);
+  });
+  const run=()=>index.run(E.compile(query),query,current,{onFirstPage:ready.resolve,count:2});
+  const work=run();
+  const early=await ready.promise;
+  assert.deepEqual(key(early),key(full.items.slice(0,2)));
+  const rank=guide.chars.findIndex(([c])=>c==='明');
+  assert.deepEqual(calls,['first1-'+rank+'.bin']);
+  hold.resolve();
+  const results=await work;
+  assert.equal(results.length,full.items.length);
+  assert.deepEqual(key(await results.page(0,20,current)),key(full.items));
+  assert.ok(calls.every(name=>!name.startsWith('p')));
+  assert.ok(calls.some(name=>name.startsWith('exclude1-')));
+  const old=calls.slice();await run();assert.deepEqual(calls,old);
+});
+
+test('首屏不足、指定朝代、目录过期及首屏请求失败均能正常检索',async t=>{
+  const {baseline,read,create,calls,guide}=await fixture(t);
+  for(const mode of ['short','dynasty','old','missing','strict']){
+    calls.length=0;
+    const query={lengths:[5,5],pairingMode:'strict',required:{all:mode==='strict'?'明月光':'明月'},
+      dynasties:mode==='dynasty'?['清']:[]};
+    const lookup=create(async path=>{
+      if(mode==='missing'&&path.includes('/first'))throw Error('offline');
+      return read(path);
+    },mode==='old'?{...guide,base:'outdated/'}:guide);
+    let preview=false;
+    const result=await lookup.run(E.compile(query),query,current,{count:mode==='short'?20:1,onFirstPage(){preview=true;}});
+    assert.equal(preview,false);
+    const full=await baseline.run(query);
+    assert.deepEqual(key(await result.page(0,20,current)),key(full.items));
+    assert.equal(calls.some(name=>name.startsWith('first')),mode==='short');
+  }
+});
+
+test('已有位置索引时，等能覆盖整页的首屏文件，不重复请求正文',async t=>{
+  const {create,read,calls,baseline}=await fixture(t);
+  const gate=Promise.withResolvers(),started=Promise.withResolvers();
+  const index=create(async path=>{
+    if(path.includes('/first')){started.resolve();await gate.promise;}
+    return read(path);
+  });
+  const q={lengths:[5,5],pairingMode:'strict',required:{all:'月'}};
+  await index.run(E.compile(q),q,current);
+  let preview;
+  const result=index.run(E.compile(q),q,current,{count:2,onFirstPage:items=>{preview=items;}})
+    .then(r=>r.page(0,2,current));
+  await started.promise;await new Promise(setImmediate);
+  gate.resolve();
+  const rows=await result;
+  assert.deepEqual(key(preview),key(rows));
+  assert.deepEqual(key(rows),key((await baseline.run(q)).items.slice(0,2)));
+  assert.equal(calls.some(name=>name.startsWith('p')),false);
+});
+
+test('只为整副排除或整轮全灰的字使用精简索引，分句排除和黄灰同字仍判断位置',async t=>{
+  const {create,calls,pairs,baseline,guide}=await fixture(t);
+  const exclude=c=>'exclude1-'+guide.chars.findIndex(([ch])=>c===ch)+'.bin';
+  const round=guess(['月月明月光','疑是地上霜'],pairs[0]);
+  for(const [options,use] of [
+    [{excluded:{all:'月'}},true],[{excluded:{upper:'月'}},false],
+    [{rounds:[round]},false],[{rounds:[guess(pairs[0],pairs[4])]},true]
+  ]){
+    calls.length=0;
+    const q={lengths:[5,5],pairingMode:'strict',...options};
+    const result=await create().run(E.compile(q),q,current);
+    assert.equal(calls.includes(exclude('月')),use);
+    assert.deepEqual(key(await result.page(0,20,current)),key((await baseline.run(q)).items));
+  }
+});
+
+test('失败文件自动重试一次，仍失败可手动重试，复用成功文件',async t=>{
+  const {create,read,calls,baseline}=await fixture(t);
+  const query={lengths:[5,5],required:{all:'月'},excluded:{all:'光'}};
+  let failures=0;
+  const lookup=create(async path=>{
+    if(path.includes('/exclude')&&++failures<=2)throw Error('offline');
+    return read(path);
+  });
+  const run=()=>lookup.run(E.compile(query),query,current);
+  await assert.rejects(run(),/offline/);
+  assert.equal(failures,2);
+  const result=await run();
+  assert.equal(failures,3);
+  assert.equal(calls.filter(c=>c.startsWith('c')).length,2);
+  assert.deepEqual(key(await result.page(0,20,current)),key((await baseline.run(query)).items));
+  let attempts=0;
+  const retry=create(async path=>{
+    if(path.includes('/p')&&++attempts===1)throw Error('transient');
+    return read(path);
+  });
+  const page=await retry.run(E.compile(query),query,current);
+  assert.equal((await page.page(0,1,current)).length,1);
+  assert.equal(attempts,2);
 });

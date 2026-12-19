@@ -3,7 +3,8 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const versionAssets = require('./version-assets.cjs');
 const {dataFiles} = require('./packed-data.cjs');
-const {directory,parseCatalog} = require('../dist/lookup.js');
+const {directory,parseCatalog,fast} = require('../dist/lookup.js');
+const {readGuide} = require('./build-lookup.cjs');
 const {gunzipSync} = require('node:zlib');
 const root = path.resolve(__dirname, '../dist');
 const files = new Map();
@@ -43,10 +44,19 @@ const expectedData = new Set(['manifest.js','manifest.json','LICENSE-chinese-poe
 for (const file of files.keys()) if(file.startsWith('data/')) assert.ok(expectedData.has(file.slice(5)),`发布目录存在未使用的数据：${file}`);
 async function checkLookup() {
   const expected = new Set();
+  const guides = readGuide(root);
   for (const n of [5,7]) {
     const base = await directory(manifest,n);
     const catalog = gunzipSync(fs.readFileSync(path.join(root,base,'catalog.bin')));
     const {rows,pageSize,entries} = parseCatalog(catalog,n);
+    assert.equal(guides[n].base,base);
+    assert.deepEqual(guides[n].chars.map(([c])=>c),[...entries.keys()].slice(0,fast.prefixes));
+    for (const [i,[,count,last]] of guides[n].chars.entries()) {
+      assert.ok(Number.isInteger(count)&&count>0&&count<=rows);
+      assert.ok(Number.isInteger(last)&&last>=Math.min(count,fast.limit)-1&&last<rows);
+      expected.add(base+fast.prefix(i)+'.bin');
+      if(i<fast.exclusions)expected.add(base+fast.exclusion(i)+'.bin');
+    }
     expected.add(base+'catalog.bin');
     expected.add(base+'order.bin');
     for (const {file} of entries.values()) expected.add(base+'c'+file+'.bin');

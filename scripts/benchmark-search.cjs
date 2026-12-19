@@ -2,6 +2,7 @@
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),assert=require('node:assert/strict');
 const E=require('../dist/engine.js'),S=require('../dist/search.js');
 const {createLookup}=require('../dist/lookup.js');
+const {readGuide}=require('./build-lookup.cjs');
 const {gunzipSync,gzipSync}=require('node:zlib');
 const folder=path.resolve(__dirname,'../dist/data'),manifest=JSON.parse(fs.readFileSync(path.join(folder,'manifest.json'),'utf8'));
 function session(){
@@ -16,16 +17,18 @@ function session(){
   const engine=S.createSearcher({manifest,load});
   return {async run(name,query){const r0=reads,b0=bytes,t=performance.now(),result=await engine.run(query);return {result,measurement:{name,ms:Math.round(performance.now()-t),fileReads:reads-r0,bytesRead:bytes-b0,results:result.items.length,...result.stats}};}};
 }
-const describe=items=>items.map(item=>[item.upper,item.lower,item.sources.map(p=>p[4])]);
-async function firstPage(query,reference){
-  let requests=0,bytes=0;
+const describe=items=>items.map(item=>[item.upper,item.lower,item.sources.map(p=>[p[2],p[4]])]);
+async function firstPage(query,reference,verifyAll=false){
+  let requests=0,bytes=0,previewBytes=0,preview;
   const lookup=createLookup(manifest,async name=>{
     const raw=fs.readFileSync(path.resolve(folder,'..',name));
     requests++;bytes+=raw.length;
+    if(name.includes('/first'))previewBytes+=raw.length;
     return gunzipSync(raw);
-  });
+  },readGuide(path.resolve(folder,'..')));
   const current=()=>true,t=performance.now();
-  const result=await lookup.run(E.compile(query),query,current);
+  const result=await lookup.run(E.compile(query),query,current,{onFirstPage:items=>{preview=items;}});
+  if(preview)assert.deepEqual(describe(preview),describe(reference.slice(0,20)));
   const rows=result.length?await result.page(0,20,current):[];
   const extra=new Set(rows.filter(r=>r.sources[0][0]===null).map(r=>Math.floor(r.sources[0][4]/manifest.metadataChunkSize)));
   for(const id of extra){
@@ -35,7 +38,17 @@ async function firstPage(query,reference){
   const ms=Math.round(performance.now()-t);
   assert.equal(result.length,reference.length);
   assert.deepEqual(describe(rows),describe(reference.slice(0,20)));
-  return {query,requests,bytes,ms,results:result.length};
+  const stats={query,requests,bytes,ms,results:result.length,previewBytes:preview?previewBytes:0};
+  if(verifyAll){
+    assert.equal(preview?.length,20);
+    assert.ok(previewBytes<60000&&bytes<750000&&requests<=11);
+    for(let start=0;start<result.length;start+=20){
+      const items=await result.page(start,20,current);
+      assert.deepEqual(describe(items),describe(reference.slice(start,start+20)));
+    }
+    stats.verifiedPages=Math.ceil(result.length/20);
+  }
+  return stats;
 }
 async function main(){
   const report=[];
@@ -60,6 +73,10 @@ async function main(){
   for(const [query,scan] of [[base,start],[narrow,fresh],[seven,allSeven],[byDynasty,qing]]){
     indexed.push(await firstPage(query,scan.result.items));
   }
+  const complex={lengths:[7,7],pairingMode:'strict',excluded:{all:'年 江 春 人 水 海 生'},
+    misplaced:[{line:'lower',chars:'月',positions:'4'},{line:'upper',chars:'月',positions:'7'},{line:'upper',chars:'见',positions:'6'}]};
+  const full=await session().run('七言错位和整副排除',complex);
+  indexed.push(await firstPage(complex,full.result.items,true));
   console.log(JSON.stringify({note:'Node CLI, no network or DOM. Scan sizes are uncompressed. Indexed sizes include compressed first-page data and any extra metadata estimated with gzip.',coverage:report,measurements:[start,refined,fresh,qing,allSeven].map(r=>r.measurement),indexed,reuseMatchesFreshScan:true},null,2));
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});
